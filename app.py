@@ -1,23 +1,22 @@
-
 import os
 import csv
 import io
+import json
+import zipfile
 import smtplib
-from threading import active_count
-import pandas as pd
+from collections import defaultdict
 from email.message import EmailMessage
 from email.mime.text import MIMEText
-from collections import defaultdict
-import smtplib
+
+import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import A4, landscape, letter
 from reportlab.lib.units import cm
 from reportlab.lib import colors
 from reportlab.pdfgen import canvas
-
-
 
 from flask import (
     Flask,
@@ -31,10 +30,9 @@ from flask import (
     render_template_string,
 )
 
-
-
-  # Change in production
-
+import data_manager
+import pdf_generator
+import optimizer
 
 # ------------------------------------------------------------
 # BRANCH MAP
@@ -51,28 +49,11 @@ BRANCH_MAP = {
     "67": "CSD"
 }
 
-
-# ------------------------------------------------------------
-# MODELS
-# ------------------------------------------------------------
-# app.py — Final Version (UNLIMITED BRANCH PAIR PATTERN + PER-BRANCH EXAMS)
-# ------------------------------------------------------------
-
-import os, csv, json, zipfile
-from collections import defaultdict
-from flask import Flask, request, render_template, send_file, flash, redirect, url_for
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from reportlab.pdfgen import canvas
-from reportlab.lib.pagesizes import letter
-
-import data_manager
-import pdf_generator
-
+# seconds the optimiser may search; keep below your host's request timeout
+SEATING_TIME_LIMIT = float(os.environ.get("SEATING_TIME_LIMIT", "5"))
 
 app = Flask(__name__)
-app.secret_key = "dev-secret-key"
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key")
 
 # -------------------------
 # CLASSES
@@ -84,7 +65,6 @@ class Student:
         self.branch = branch
         self.year = year
         self.subject = subject
-
 
 
 class Seat:
@@ -142,7 +122,7 @@ def parse_students_csv(file):
 
         try:
             branch, year = decode_rollno(rollno)
-        except:
+        except Exception:
             errors.append(f"Row {i}: Invalid rollno format")
             continue
 
@@ -168,16 +148,16 @@ def group_students(students):
 # SEATING LOGIC (UNCHANGED CORE)
 # ------------------------------------------------------------
 def is_safe(seat_map, room_id, r, c, branch):
-    directions = [(-1,0),(1,0),(0,-1),(0,1)]
+    directions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
     for dr, dc in directions:
-        key = (room_id, r+dr, c+dc)
+        key = (room_id, r + dr, c + dc)
         if key in seat_map and seat_map[key].branch == branch:
             return False
     return True
 
-def generate_seating(groups, exams_for_branch, rooms):
 
+def generate_seating(groups, exams_for_branch, rooms):
     sorted_branches = sorted(
         groups.keys(), key=lambda b: len(groups[b]), reverse=True
     )
@@ -201,7 +181,6 @@ def generate_seating(groups, exams_for_branch, rooms):
 
         for c in range(cols):
             for r in range(rows):
-
                 seat_id = f"{room_id}-{r}-{c}"
                 seat_obj = Seat(seat_id, room_id, r, c)
                 seats.append(seat_obj)
@@ -276,6 +255,8 @@ def generate_seating(groups, exams_for_branch, rooms):
                     break
 
     return assigns, seats
+
+
 # -------------------------
 # SEATING LOGIC (V2)
 # -------------------------
@@ -284,63 +265,54 @@ def generate_branch_pairs(branches):
     pairs = []
     i = 0
     while i < len(branches):
-        if i+1 < len(branches):
-            pairs.append((branches[i], branches[i+1]))
+        if i + 1 < len(branches):
+            pairs.append((branches[i], branches[i + 1]))
         else:
             pairs.append((branches[i], None))
         i += 2
     return pairs
+
 
 def generate_seating_v2(all_students, room_list):
     """
     all_students: list of Student objects (with subject assigned)
     room_list: list of room dicts from DB
     """
-    
-    # 1. Group students by branch
     groups = defaultdict(list)
     for s in all_students:
         groups[s.branch].append(s)
-    
-    # Sort students in each group by roll
+
     for br in groups:
         groups[br].sort(key=lambda x: x.roll)
-        
+
     sorted_branches = sorted(groups.keys(), key=lambda b: len(groups[b]), reverse=True)
     branch_pairs = generate_branch_pairs(sorted_branches)
     num_pairs = len(branch_pairs)
-    
+
     if num_pairs == 0:
         return {}, []
 
     next_index = {br: 0 for br in sorted_branches}
     assigns = {}
     seats = []
-
     seat_map = {}
 
     for room in rooms:
-
         room_no = room["room_no"]
         rows = room["rows"]
         cols = room["cols"]
         room_id = f"R{room_no}"
 
-        # Select max 4 branches for this room
-        # ✅ pick top 4 branches that still have students left
         room_branches = [
             br for br in sorted_branches
             if next_index[br] < len(groups[br])
         ][:4]
-        
-           # 🔥 shift for next room
 
         if not room_branches:
             continue
 
         for c in range(cols):
             for r in range(rows):
-
                 seat_id = f"{room_id}-{r}-{c}"
                 seat_obj = Seat(seat_id, room_id, r, c)
                 seats.append(seat_obj)
@@ -358,9 +330,7 @@ def generate_seating_v2(all_students, room_list):
 
                 active_count = len(active_branches)
 
-                # CASE 1: ONLY ONE BRANCH
                 if active_count == 1:
-
                     br = active_branches[0]
                     stu = groups[br][next_index[br]]
                     stu.subject = exams_for_branch.get(br, "")
@@ -370,13 +340,10 @@ def generate_seating_v2(all_students, room_list):
                     next_index[br] += 1
                     continue
 
-                # CASE 2 OR 3 BRANCHES
-                if active_count in (2,3):
-
+                if active_count in (2, 3):
                     assigned = False
 
                     for try_branch in active_branches:
-
                         if next_index[try_branch] >= len(groups[try_branch]):
                             continue
 
@@ -406,15 +373,10 @@ def generate_seating_v2(all_students, room_list):
 
                     continue
 
-                # CASE 4 BRANCHES
-                # CASE 4 BRANCHES
                 if active_count == 4:
-
                     assigned = False
 
-                    # try all branches safely
                     for try_branch in active_branches:
-
                         if next_index[try_branch] >= len(groups[try_branch]):
                             continue
 
@@ -428,8 +390,8 @@ def generate_seating_v2(all_students, room_list):
                         seat_map[(room_id, r, c)] = stu
                         next_index[try_branch] += 1
                         assigned = True
-                        break                   
-# fallback (if no safe option)
+                        break
+
                     if not assigned:
                         for try_branch in active_branches:
                             if next_index[try_branch] < len(groups[try_branch]):
@@ -438,7 +400,10 @@ def generate_seating_v2(all_students, room_list):
                                 seat_map[(room_id, r, c)] = stu
                                 next_index[try_branch] += 1
                                 break
-    return assigns, seats 
+
+    return assigns, seats
+
+
 # ------------------------------------------------------------
 # FILE OUTPUT
 # ------------------------------------------------------------
@@ -455,15 +420,9 @@ def write_assignments_csv(assigns, students_map, path):
 
 
 def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_path):
-    from reportlab.lib.pagesizes import A4, landscape
-
     c = canvas.Canvas(out_path, pagesize=landscape(A4))
     width, height = landscape(A4)
 
-
-    # -------------------------
-    # HEADER
-    # -------------------------
     c.setFont("Helvetica-Bold", 12)
     c.drawCentredString(width / 2, height - 2 * cm, "VARDHAMAN COLLEGE OF ENGINEERING")
 
@@ -476,9 +435,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
     c.setFont("Helvetica", 9)
     c.drawRightString(width - 2 * cm, height - 3.6 * cm, "Mid / Semester Examination")
 
-    # -------------------------
-    # SEATING GRID CONFIG
-    # -------------------------
     start_x = 2 * cm
     start_y = height - 5 * cm
 
@@ -488,10 +444,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
     cell_w = 2.6 * cm
     cell_h = 1.4 * cm
 
-
-    # -------------------------
-    # DRAW GRID
-    # -------------------------
     c.setStrokeColor(colors.black)
 
     for r in range(rows + 1):
@@ -510,9 +462,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
             start_y - rows * cell_h,
         )
 
-    # -------------------------
-    # FILL SEATS
-    # -------------------------
     c.setFont("Helvetica", 7)
 
     for roll, seat in assigns.items():
@@ -527,9 +476,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
         c.drawString(x, y, roll)
         c.drawString(x, y - 0.35 * cm, s.subject)
 
-    # -------------------------
-    # BRANCH / YEAR SUMMARY
-    # -------------------------
     summary = defaultdict(lambda: defaultdict(int))
 
     for roll, seat in assigns.items():
@@ -555,9 +501,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
             c.drawString(x, y, f"Y{year} : {summary[branch][year]}")
         x += 3.2 * cm
 
-    # -------------------------
-    # INVIGILATOR SECTION
-    # -------------------------
     sign_y = 2.2 * cm
 
     c.setFont("Helvetica", 9)
@@ -567,9 +510,6 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
     c.drawString(2 * cm, sign_y - 1 * cm, "Signature:")
     c.line(6 * cm, sign_y - 1.1 * cm, 14 * cm, sign_y - 1.1 * cm)
 
-    # -------------------------
-    # FINALIZE
-    # -------------------------
     c.showPage()
     c.save()
 
@@ -582,6 +522,7 @@ def generate_room_pdf_exact_layout(room_id, seats, assigns, students_map, out_pa
 def step1():
     return render_template("step1.html")
 
+
 @app.route("/popup")
 def popup():
     return render_template("popup.html")
@@ -589,7 +530,6 @@ def popup():
 
 @app.route("/generate", methods=["POST"])
 def generate():
-
     files = request.files.getlist("students_csv")
 
     if not files:
@@ -621,12 +561,11 @@ def generate():
 
     students = all_students
 
-    exams_for_branch = {
-        f"{s.branch}_Y{s.year}": s.subject for s in students
-    }
+    if len({s.roll for s in students}) != len(students):
+        flash("The uploaded files contain duplicate roll numbers")
+        return redirect(url_for("step1"))
 
     rooms = []
-
     form = request.form.to_dict(flat=False)
 
     for key in form:
@@ -643,38 +582,46 @@ def generate():
                 "cols": cols
             })
 
-    groups = group_students(students)
-    assigns, seats = generate_seating(groups, exams_for_branch, rooms)
+    try:
+        problem = optimizer.Problem(students, rooms)
+    except ValueError as e:
+        flash(str(e))
+        return redirect(url_for("step1"))
+
+    labels, _ = optimizer.optimize(problem, time_limit=SEATING_TIME_LIMIT)
+    seats = [Seat(f"{room}-{r}-{c}", room, r, c)
+             for room, r, c, _ in problem.seats]
+    seat_at = {(s.room, s.r, s.c): s for s in seats}
+    assigns = {roll: seat_at[pos]
+               for roll, pos in problem.to_assignment(labels).items()}
+    quality = problem.report(labels)
 
     students_map = {s.roll: s for s in students}
 
     os.makedirs("static", exist_ok=True)
-
-    write_assignments_csv(assigns, students_map,
-                          "static/assignments.csv")
+    write_assignments_csv(assigns, students_map, "static/assignments.csv")
 
     rooms_by_id = defaultdict(list)
-
     for s in seats:
         rooms_by_id[s.room].append(s)
 
     room_pdfs = []
-
     for room_id, room_seats in rooms_by_id.items():
         pdf_path = f"static/{room_id}.pdf"
         generate_room_pdf_exact_layout(
-        room_id=room_id,
-        seats=room_seats,
-        assigns=assigns,
-        students_map=students_map,
-        out_path=pdf_path
+            room_id=room_id,
+            seats=room_seats,
+            assigns=assigns,
+            students_map=students_map,
+            out_path=pdf_path
         )
         room_pdfs.append(f"{room_id}.pdf")
 
     result = {
         "assigned": len(assigns),
         "total": len(students),
-        "room_pdfs": room_pdfs
+        "room_pdfs": room_pdfs,
+        "quality": quality
     }
 
     return render_template("index.html", result=result)
@@ -682,15 +629,13 @@ def generate():
 
 @app.route("/download_assignments")
 def download_assignments():
-    return send_file("static/assignments.csv",
-                     as_attachment=True)
+    return send_file("static/assignments.csv", as_attachment=True)
 
 
 # ================= FACULTY MAIL SYSTEM =================
 
 @app.route("/faculty", methods=["POST"])
 def faculty_upload():
-
     file = request.files.get("faculty_csv")
 
     if not file or not file.filename.endswith(".csv"):
@@ -703,22 +648,19 @@ def faculty_upload():
         return result
 
     session["faculty_preview"] = result
-
     return "Faculty CSV Uploaded Successfully"
+
 
 @app.route("/send-faculty-mails", methods=["POST"])
 def send_faculty_mails():
-
     preview = session.get("faculty_preview")
 
     if not preview:
         return "No data found"
 
     for row in preview:
-
         email = str(row.get("email", "")).strip()
 
-        # ❌ skip invalid values
         if email == "" or email.lower() == "nan" or "@" not in email:
             continue
 
@@ -743,6 +685,7 @@ REQUIRED_COLUMNS = [
 ]
 
 VALIDATED_FILE = "validated.csv"
+
 
 @app.route("/faculty")
 def faculty_home():
@@ -874,6 +817,7 @@ button:hover{
 </html>
 """
 
+
 # ================= UPLOAD + VALIDATE =================
 @app.route("/faculty/upload", methods=["POST"])
 def upload():
@@ -884,13 +828,10 @@ def upload():
 
     df = pd.read_csv(file)
 
-    # Validate required columns
     if not all(col in df.columns for col in REQUIRED_COLUMNS):
         return "<h3 style='color:red;text-align:center;'>CSV format incorrect! Required columns missing.</h3>"
 
-    # Save validated file
     df.to_csv(VALIDATED_FILE, index=False)
-
     table_html = df.to_html(classes="data", index=False)
 
     return f"""
@@ -940,23 +881,25 @@ def upload():
     </html>
     """
 
+
 # ================= SEND EMAILS =================
 @app.route("/faculty/send")
 def send_emails():
     df = pd.read_csv(VALIDATED_FILE)
 
-    sender_email = "your_email@gmail.com"
-    sender_password = "your_app_password"
+    sender_email = os.environ.get("MAIL_EMAIL")
+    sender_password = os.environ.get("MAIL_PASSWORD")
+
+    if not sender_email or not sender_password:
+        return "<h3 style='color:red;text-align:center;'>Mail credentials are not configured in environment variables.</h3>", 500
 
     for index, row in df.iterrows():
-
         subject = "Invigilation Duty Intimation"
 
         body = f"""
 Dear {row['faculty_name']},
 
 This is to inform you that you are assigned invigilation duty for the examination.
-.
 
 Exam Date  : {row['exam_date']}
 Exam Time  : {row['exam_time']}
@@ -977,7 +920,7 @@ Vardhaman College of Engineering
         msg["To"] = row["email"]
 
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login("herekarnithish@gmail.com", "wuas vovf ikys nrre")
+            server.login(sender_email, sender_password)
             server.send_message(msg)
 
     return """
@@ -1033,44 +976,34 @@ button:hover{
 """
 
 
-
-
-
-# ------------------------------------------------------------
-# RUN
-# ------------------------------------------------------------
-
-if __name__ == "__main__":
-    app.run(debug=True)
-
-    
 # -------------------------
 # PNG / PDF UTILS
 # -------------------------
 
 def draw_room_png(seats, assigns, students_map, out_path):
-    if not seats: return
+    if not seats:
+        return
     max_r = max(s.r for s in seats)
     max_c = max(s.c for s in seats)
-    
+
     fig, ax = plt.subplots(figsize=(max_c + 2, max_r + 2))
     ax.set_xlim(0, max_c + 1)
     ax.set_ylim(0, max_r + 1)
     ax.invert_yaxis()
-    ax.axis("off") # Hide axes
-    
+    ax.axis("off")
+
     for s in seats:
         ax.add_patch(plt.Rectangle((s.c, s.r), 1, 1, fill=False))
         label = ""
         for roll, seat in assigns.items():
             if seat.seat_id == s.seat_id:
                 st = students_map[roll]
-                # Label format: Roll / Branch / Subject
                 label = f"{roll}\n{st.branch}\n{st.subject}"
         ax.text(s.c + 0.1, s.r + 0.5, label, fontsize=6)
-        
+
     plt.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
+
 
 def png_to_pdf(png_path, pdf_path, title, subtitle):
     c = canvas.Canvas(pdf_path, pagesize=letter)
@@ -1078,37 +1011,30 @@ def png_to_pdf(png_path, pdf_path, title, subtitle):
     c.drawString(72, 750, title)
     c.setFont("Helvetica", 12)
     c.drawString(72, 730, subtitle)
-    
-    # Draw Image
+
     try:
         c.drawImage(png_path, 72, 200, width=450, height=450, preserveAspectRatio=True)
-    except:
+    except Exception:
         pass
-        
+
     c.save()
+
 
 # -------------------------
 # ROUTES: HOME & WIZARD
 # -------------------------
 
-@app.route("/")
+@app.route("/dashboard")
 def index():
-    # Calculate stats for dashboard
     rooms_count = len(data_manager.get_rooms())
     subjects_count = len(data_manager.get_subjects())
-    
-    # Calculate total students from series
-    # We can use get_all_generated_students() but that might be heavy if many.
-    # Let's count quickly from series ranges.
+
     total_students = 0
     series = data_manager.get_student_series()
     for s in series:
-        # Assuming format "PrefixNumber", we can try to parse or just call the utility
-        # Using the utility is safer.
         students = data_manager.parse_series(s)
         total_students += len(students)
 
-    
     active_exam = None
     if os.path.exists("active_exam.json"):
         with open("active_exam.json", "r") as f:
@@ -1121,60 +1047,48 @@ def index():
     }
     return render_template("dashboard.html", stats=stats, active_exam=active_exam)
 
+
 @app.route("/end_exam", methods=["POST"])
 def end_exam():
-    # Clear active exam data
     if os.path.exists("active_exam.json"):
         os.remove("active_exam.json")
-    
-    # Optionally clean static folder?
-    # For now, just clearing the dashboard state.
+
     flash("Exam cleared successfully.", "success")
     return redirect(url_for("index"))
 
 
-
 @app.route("/wizard/start")
 def wizard_start():
-    # Fetch all active branches per year to display availability in Step 1
     series = data_manager.get_student_series()
     availability = defaultdict(set)
     for s in series:
         availability[s["year"]].add(s["branch"])
-    
-    # Convert to sorted lists
-    # {1: ["CIVIL", "CSE", "ECE", "MECH"], 2: ...}
+
     years_data = {}
     for y in range(1, 5):
         if y in availability:
             years_data[y] = sorted(list(availability[y]))
         else:
             years_data[y] = []
-            
+
     return render_template("wizard_step1.html", years_data=years_data)
-
-
 
 
 @app.route("/wizard/step2", methods=["POST"])
 def wizard_step2():
     exam_name = request.form.get("exam_name")
-    years = request.form.getlist("years") # ['1', '3'] etc
-    years = [int(y) for y in years]
-    
-    # Get series for these years to find branches
+    years = [int(y) for y in request.form.getlist("years")]
+
     all_series = data_manager.get_student_series()
     active_branches_by_year = defaultdict(set)
-    
+
     for s in all_series:
         if s["year"] in years:
             active_branches_by_year[s["year"]].add(s["branch"])
-            
-    # Convert sets to sorted lists
+
     branches_by_year = {y: sorted(list(b)) for y, b in active_branches_by_year.items()}
-    
     all_subjects = data_manager.get_subjects()
-    
+
     return render_template(
         "wizard_step2.html",
         exam_name=exam_name,
@@ -1183,55 +1097,37 @@ def wizard_step2():
         all_subjects=all_subjects
     )
 
+
 @app.route("/wizard/step3", methods=["POST"])
 def wizard_step3():
     exam_name = request.form.get("exam_name")
-    selected_years_str = request.form.get("selected_years") # "1,3"
-    
-    # Parse Subject Map
-    # Form data: "subject_1_CSE": "DBMS", "subject_3_ECE": "DLD"
+    selected_years_str = request.form.get("selected_years")
+
     subject_map = {}
-    
     for key, val in request.form.items():
         if key.startswith("subject_"):
-            # key format: subject_YEAR_BRANCH
             parts = key.split("_")
             if len(parts) >= 3:
-                year = int(parts[1])
-                branch = parts[2]
                 subject_map[key] = val
-                
-    # Calculate Total Students for Capacity Guidance
+
     total_students_count = 0
     all_series = data_manager.get_student_series()
-    
-    # Filter series matching the selected map
-    # Logic: If (year, branch) is in subject_map, count matches
-    # subject_map keys: subject_1_CSE
-    
+
     active_pairs = set()
     for k in subject_map.keys():
         parts = k.split("_")
-        y = int(parts[1])
-        b = parts[2]
-        active_pairs.add((y, b))
-        
+        active_pairs.add((int(parts[1]), parts[2]))
+
     for s in all_series:
         if (s["year"], s["branch"]) in active_pairs:
-             # Fast count using range logic if available or parsing
-             batch_list = data_manager.parse_series(s)
-             total_students_count += len(batch_list)
+            batch_list = data_manager.parse_series(s)
+            total_students_count += len(batch_list)
 
-    # Determine Efficiency Factor (1.0 for multi-branch, 0.5 for single-branch)
-    unique_branches = set()
-    for k in subject_map.keys():
-        parts = k.split("_")
-        unique_branches.add(parts[2])
-    
+    unique_branches = {k.split("_")[2] for k in subject_map.keys()}
     efficiency_factor = 0.5 if len(unique_branches) == 1 else 1.0
 
     all_rooms = data_manager.get_rooms()
-    
+
     return render_template(
         "wizard_step3.html",
         exam_name=exam_name,
@@ -1242,54 +1138,41 @@ def wizard_step3():
         efficiency_factor=efficiency_factor
     )
 
+
 @app.route("/generate_v2", methods=["POST"])
 def generate_v2():
     exam_name = request.form.get("exam_name")
     selected_years_str = request.form.get("selected_years", "")
     selected_years = [int(y) for y in selected_years_str.split(",") if y]
-    
+
     subject_map_json = request.form.get("subject_map")
-    subject_map_raw = json.loads(subject_map_json) # {"subject_1_CSE": "DBMS"}
-    
-    # Transform map to (Year, Branch) -> Subject
-    # Actually just (Branch, Year) -> Subject mostly?
-    # Let's map it: map[(year, branch)] = subject
+    subject_map_raw = json.loads(subject_map_json)
+
     final_subject_map = {}
     for k, v in subject_map_raw.items():
         parts = k.split("_")
-        y = int(parts[1])
-        b = parts[2]
-        final_subject_map[(y, b)] = v
-        
+        final_subject_map[(int(parts[1]), parts[2])] = v
+
     room_ids = request.form.getlist("room_ids")
-    
-    # 1. Fetch Students
+
     raw_students = data_manager.get_all_generated_students(year_filter=selected_years)
-    
-    # 2. Assign Subjects
+
     processed_students = []
     for s in raw_students:
         key = (s["year"], s["branch"])
         if key in final_subject_map:
-            stu_obj = Student(s["roll"], s["branch"], s["year"], final_subject_map[key])
-            processed_students.append(stu_obj)
-            
-    # 3. Fetch Rooms
+            processed_students.append(
+                Student(s["roll"], s["branch"], s["year"], final_subject_map[key])
+            )
+
     db_rooms = data_manager.get_rooms()
     selected_rooms_data = [r for r in db_rooms if r["id"] in room_ids]
-    
-    # --- V2.1: Capacity Validation ---
+
     total_seats = sum(r["rows"] * r["cols"] for r in selected_rooms_data)
     total_students = len(processed_students)
-    
+
     if total_students > total_seats:
         flash(f"⚠️ Capacity Error: You have {total_students} students but only {total_seats} seats selected. Please select more rooms.", "error")
-        # Redirect back to Step 3 (Select Rooms)
-        # We need to re-pass variables to render Step 3. 
-        # Easier to redirect to Wizard Start? Or just re-render template.
-        # Since Step 3 depends on form data from Step 2, re-rendering `wizard_step3` needs that data.
-        # Let's try to grab it from hidden input if possible, or robustly:
-        # Re-render wizard_step3.html with context
         return render_template(
             "wizard_step3.html",
             exam_name=exam_name,
@@ -1298,16 +1181,12 @@ def generate_v2():
             all_rooms=db_rooms,
             error_message=f"Insufficient Capacity ({total_students} students > {total_seats} seats)"
         )
-    # ---------------------------------
-    
-    # 4. Generate
+
     assigns, seats = generate_seating_v2(processed_students, selected_rooms_data)
-    
-    # 5. Output
+
     os.makedirs("static", exist_ok=True)
     students_map = {s.roll: s for s in processed_students}
-    
-    # Save CSV
+
     with open("static/assignments.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["roll", "branch", "year", "subject", "room", "row", "col"])
@@ -1316,17 +1195,14 @@ def generate_v2():
                 seat = assigns[roll]
                 w.writerow([roll, st.branch, st.year, st.subject, seat.room, seat.r, seat.c])
 
-    # PNGs/PDFs
     rooms_grouped = defaultdict(list)
     for s in seats:
         rooms_grouped[s.room].append(s)
-        
+
     room_pngs = []
-    
-    # Save active exam file for Dashboard history
     active_exam_info = {
         "name": exam_name,
-        "date": "2026-01-29", # Todo: dynamic date
+        "date": "2026-01-29",
         "students": total_students,
         "rooms": list(rooms_grouped.keys())
     }
@@ -1335,21 +1211,18 @@ def generate_v2():
 
     for room_name, r_seats in rooms_grouped.items():
         safe_name = room_name.replace(" ", "_")
-        png_path = f"static/{safe_name}.png"
         pdf_path = f"static/{safe_name}.pdf"
-        
-        # New PDF generator
+
         pdf_generator.generate_room_pdf(
-            pdf_path, 
-            room_name, 
-            exam_name, 
-            r_seats, 
-            assigns, 
+            pdf_path,
+            room_name,
+            exam_name,
+            r_seats,
+            assigns,
             students_map
         )
-        room_pngs.append(safe_name + ".pdf") # Keep track of files to zip
+        room_pngs.append(safe_name + ".pdf")
 
-    # Create ZIP of all PDFs
     zip_path = "static/all_assignments.zip"
     with zipfile.ZipFile(zip_path, 'w') as zipf:
         for f in room_pngs:
@@ -1357,21 +1230,18 @@ def generate_v2():
             if os.path.exists(file_path):
                 zipf.write(file_path, arcname=f)
 
-
-
-    # Pass room names instead of pngs
     result = {
         "assigned": len(assigns),
         "total": len(processed_students),
-        "rooms": list(rooms_grouped.keys()) # just names
+        "rooms": list(rooms_grouped.keys())
     }
-    
+
     return render_template("results.html", result=result)
+
 
 @app.route("/download_zip")
 def download_zip():
     return send_file("static/all_assignments.zip", as_attachment=True)
-
 
 
 # -------------------------
@@ -1382,6 +1252,7 @@ def download_zip():
 def manage_rooms():
     return render_template("rooms.html", rooms=data_manager.get_rooms())
 
+
 @app.route("/rooms/add", methods=["POST"])
 def add_room():
     name = request.form.get("name")
@@ -1390,14 +1261,17 @@ def add_room():
     data_manager.add_room(name, rows, cols)
     return redirect(url_for("manage_rooms"))
 
+
 @app.route("/rooms/delete/<id>", methods=["POST"])
 def delete_room(id):
     data_manager.delete_room(id)
     return redirect(url_for("manage_rooms"))
 
+
 @app.route("/subjects", methods=["GET"])
 def manage_subjects():
     return render_template("subjects.html", subjects=data_manager.get_subjects())
+
 
 @app.route("/subjects/add", methods=["POST"])
 def add_subject():
@@ -1405,14 +1279,17 @@ def add_subject():
     data_manager.add_subject(name)
     return redirect(url_for("manage_subjects"))
 
+
 @app.route("/subjects/delete/<name>", methods=["POST"])
 def delete_subject(name):
     data_manager.delete_subject(name)
     return redirect(url_for("manage_subjects"))
 
+
 @app.route("/students", methods=["GET"])
 def manage_students():
     return render_template("students.html", series=data_manager.get_student_series())
+
 
 @app.route("/students/add", methods=["POST"])
 def add_series():
@@ -1423,10 +1300,12 @@ def add_series():
     data_manager.add_student_series(branch, year, start, end)
     return redirect(url_for("manage_students"))
 
+
 @app.route("/students/delete/<id>", methods=["POST"])
 def delete_series(id):
     data_manager.delete_student_series(id)
     return redirect(url_for("manage_students"))
+
 
 def validate_faculty_csv(file):
     required_fields = {
@@ -1458,21 +1337,23 @@ def validate_faculty_csv(file):
 
     return True, rows
 
-EMAIL_USER = "yourgmail@gmail.com"
-EMAIL_PASS = "your_app_password"
 
 def send_invigilation_email(to_email, faculty_name, branch, exam_date, time_slot):
-
     to_email = str(to_email).strip()
 
-    # ❌ FINAL SAFETY CHECK
     if to_email == "" or to_email.lower() == "nan" or "@" not in to_email:
         return
 
+    email_user = os.environ.get("MAIL_EMAIL")
+    email_pass = os.environ.get("MAIL_PASSWORD")
+
+    if not email_user or not email_pass:
+        raise ValueError("MAIL_EMAIL and MAIL_PASSWORD environment variables are not set.")
+
     msg = EmailMessage()
     msg["Subject"] = f"Invigilation Duty – {exam_date}"
-    msg["From"] = str(EMAIL_USER)
-    msg["To"] = to_email   # ✅ now always string
+    msg["From"] = str(email_user)
+    msg["To"] = to_email
 
     msg.set_content(f"""
 Dear {faculty_name},
@@ -1490,10 +1371,9 @@ Examination Branch
 """)
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(EMAIL_USER, EMAIL_PASS)
+        server.login(email_user, email_pass)
         server.send_message(msg)
+
 
 if __name__ == "__main__":
     app.run(debug=True)
-
-

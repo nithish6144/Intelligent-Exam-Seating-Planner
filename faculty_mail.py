@@ -5,7 +5,7 @@ from email.mime.text import MIMEText
 import os
 
 app = Flask(__name__)
-app.secret_key = "examcellsecret"
+app.secret_key = os.environ.get("SECRET_KEY", "dev-secret")
 
 REQUIRED_COLUMNS = [
     'faculty_id',
@@ -216,8 +216,11 @@ def upload():
 def send_emails():
     df = pd.read_csv(VALIDATED_FILE)
 
-    sender_email = "your_email@gmail.com"
-    sender_password = "your_app_password"
+    sender_email = os.environ.get("MAIL_EMAIL")
+    sender_password = os.environ.get("MAIL_PASSWORD")
+
+    if not sender_email or not sender_password:
+        return "<h3 style='color:red;text-align:center;'>Mail credentials are not configured in environment variables.</h3>", 500
 
     for index, row in df.iterrows():
 
@@ -227,7 +230,6 @@ def send_emails():
 Dear {row['faculty_name']},
 
 This is to inform you that you are assigned invigilation duty for the examination.
-.
 
 Exam Date  : {row['exam_date']}
 Exam Time  : {row['exam_time']}
@@ -248,7 +250,7 @@ Vardhaman College of Engineering
         msg["To"] = row["email"]
 
         with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login("herekarnithish@gmail.com", "wuas vovf ikys nrre")
+            server.login(sender_email, sender_password)
             server.send_message(msg)
 
     return """
@@ -305,4 +307,3 @@ button:hover{
 
 if __name__ == "__main__":
     app.run(debug=True)
-

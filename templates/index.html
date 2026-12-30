@@ -60,6 +60,13 @@ iframe {
 
   <p><b>Assigned:</b> {{result.assigned}} / {{result.total}}</p>
 
+  {% if result.quality %}
+  <p><b>Neighbouring pairs writing the same paper:</b>
+     side by side {{ result.quality.same_subject_side }},
+     front/back {{ result.quality.same_subject_front }},
+     diagonal {{ result.quality.same_subject_diagonal }}</p>
+  {% endif %}
+
   <a class="btn" href="{{ url_for('download_assignments') }}">
     ⬇️ Download assignments.csv
   </a>
